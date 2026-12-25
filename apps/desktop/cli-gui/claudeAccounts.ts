@@ -14,19 +14,24 @@ export async function selectedClaudeAccount(runtimeRoot: string): Promise<Claude
     throw new Error('client.officialAccounts.storageFailed');
   }
   if (selection.id == null) return null;
-  if (typeof selection.id !== 'string' || !ACCOUNT_ID.test(selection.id)) {
+  return claudeAccount(runtimeRoot, selection.id);
+}
+
+export async function claudeAccount(runtimeRoot: string, id: unknown): Promise<ClaudeBinding> {
+  if (typeof id !== 'string' || !ACCOUNT_ID.test(id)) {
     throw new Error('client.officialAccounts.invalidRequest');
   }
+  const root = dirname(runtimeRoot);
   try {
-    const profile = JSON.parse(await readFile(join(root, 'accounts', selection.id, 'claude-profile.json'), 'utf8')) as {
+    const profile = JSON.parse(await readFile(join(root, 'accounts', id, 'claude-profile.json'), 'utf8')) as {
       id?: unknown; configDir?: unknown;
     };
-    if (profile.id !== selection.id || typeof profile.configDir !== 'string' || !isAbsolute(profile.configDir)) {
+    if (profile.id !== id || typeof profile.configDir !== 'string' || !isAbsolute(profile.configDir)) {
       throw new Error('Invalid profile');
     }
     const child = relative(join(root, 'claude-profiles'), profile.configDir);
     if (!child || child.startsWith('..') || isAbsolute(child)) throw new Error('Invalid profile directory');
-    return { id: selection.id, directory: profile.configDir };
+    return { id, directory: profile.configDir };
   } catch { throw new Error('client.officialAccounts.storageFailed'); }
 }
 

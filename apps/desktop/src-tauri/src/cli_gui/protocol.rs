@@ -39,8 +39,23 @@ pub(crate) struct Request {
     engine: Engine,
     #[serde(skip_serializing_if = "Option::is_none")]
     phone: Option<PhoneTarget>,
+    #[serde(
+        default,
+        rename = "remoteWorkspace",
+        skip_deserializing,
+        skip_serializing_if = "Option::is_none"
+    )]
+    remote_workspace: Option<super::remote_workspace::RemoteWorkspaceContext>,
     #[serde(flatten)]
     action: Action,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RemoteTarget {
+    pub(super) profile_id: String,
+    pub(super) profile_name: String,
+    pub(super) profile_revision: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -86,6 +101,8 @@ enum Action {
     Catalog {
         cwd: Option<String>,
         id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remote_target: Option<RemoteTarget>,
     },
     List {
         archived: bool,
@@ -110,6 +127,8 @@ enum Action {
         model: String,
         mode: Option<String>,
         effort: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remote_target: Option<RemoteTarget>,
     },
     Read {
         id: String,
@@ -120,6 +139,12 @@ enum Action {
         detail_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail_chunk: Option<DetailChunk>,
+    },
+    SideQuestion {
+        id: String,
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        revision: Option<u32>,
     },
     Send {
         id: String,
@@ -144,12 +169,16 @@ enum Action {
         transfer_mode: TransferMode,
         #[serde(skip_serializing_if = "Option::is_none")]
         enqueue: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        steer_turn_id: Option<String>,
     },
     Queue {
         id: String,
         command: QueueCommand,
         #[serde(skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        steer_turn_id: Option<String>,
     },
     Image {
         id: String,
@@ -230,7 +259,35 @@ fn directory(value: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_remote_target(engine: &Engine, target: &RemoteTarget) -> Result<()> {
+    if !matches!(engine, Engine::Claude)
+        || target.profile_id.is_empty()
+        || target.profile_id.len() > 128
+        || !target
+            .profile_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        || target.profile_name.trim().is_empty()
+        || target.profile_name.len() > 80
+        || target.profile_name.chars().any(char::is_control)
+        || target.profile_revision == 0
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
 impl Request {
+    fn validate_steer(&self, turn: Option<&str>, allowed: bool) -> Result<()> {
+        if let Some(turn) = turn {
+            if !matches!(self.engine, Engine::Claude) || !allowed || turn.trim().is_empty() {
+                return Err(Error::Invalid);
+            }
+            bounded(turn, 200)?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn prepare(self, app: &tauri::AppHandle) -> Result<Self> {
         let host = app.clone();
         let (mut request, references) =
@@ -250,6 +307,34 @@ impl Request {
             }
         }
         Ok(request)
+    }
+
+    pub(super) fn remote_target(&self) -> Option<(&RemoteTarget, &str)> {
+        match &self.action {
+            Action::Create {
+                cwd,
+                remote_target: Some(target),
+                ..
+            } => Some((target, cwd)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn set_remote_workspace(
+        &mut self,
+        remote_workspace: super::remote_workspace::RemoteWorkspaceContext,
+    ) {
+        self.remote_workspace = Some(remote_workspace);
+    }
+
+    pub(super) fn remote_workspace_token(&self) -> Option<&str> {
+        self.remote_workspace
+            .as_ref()
+            .map(|context| context.workspace_token.as_str())
+    }
+
+    pub(super) fn is_remote_workspace_create(&self) -> bool {
+        self.remote_workspace.is_some()
     }
 
     fn prepare_inputs(self, app: &tauri::AppHandle) -> Result<(Self, Vec<String>)> {
@@ -329,10 +414,17 @@ impl Request {
                 model,
                 mode,
                 effort,
+                remote_target,
                 ..
             } => {
                 if !cwd.trim().is_empty() {
                     directory(cwd)?;
+                }
+                if let Some(target) = remote_target {
+                    validate_remote_target(&self.engine, target)?;
+                    if cwd.trim().is_empty() {
+                        return Err(Error::Invalid);
+                    }
                 }
                 bounded(model, 300)?;
                 if let Some(effort) = effort {
@@ -342,13 +434,30 @@ impl Request {
                     bounded(mode, 300)?;
                 }
             }
-            Action::Catalog { cwd, id } => {
+            Action::Catalog {
+                cwd,
+                id,
+                remote_target,
+            } => {
                 if let Some(cwd) = cwd {
                     directory(cwd)?;
                 }
                 if let Some(id) = id {
                     bounded(id, 200)?;
                 }
+                if let Some(target) = remote_target {
+                    validate_remote_target(&self.engine, target)?;
+                    if id.is_some() {
+                        return Err(Error::Invalid);
+                    }
+                }
+            }
+            Action::SideQuestion { id, text, .. } => {
+                if !matches!(self.engine, Engine::Claude) || text.trim().is_empty() {
+                    return Err(Error::Invalid);
+                }
+                bounded(id, 200)?;
+                bounded(text, 16_384)?;
             }
             Action::Send {
                 id,
@@ -359,9 +468,15 @@ impl Request {
                 images,
                 attachments,
                 context,
+                enqueue,
+                steer_turn_id,
                 ..
             } => {
                 bounded(id, 200)?;
+                self.validate_steer(
+                    steer_turn_id.as_deref(),
+                    *enqueue != Some(true) && context.is_none(),
+                )?;
                 validate_images(images)?;
                 if let Some(context) = context {
                     bounded(context, 128_000)?;
@@ -406,8 +521,10 @@ impl Request {
                 id,
                 command,
                 message_id,
+                steer_turn_id,
             } => {
                 bounded(id, 200)?;
+                self.validate_steer(steer_turn_id.as_deref(), *command == QueueCommand::SendNow)?;
                 if *command != QueueCommand::Flush {
                     bounded(message_id.as_deref().ok_or(Error::Invalid)?, 200)?;
                 }

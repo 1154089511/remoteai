@@ -166,7 +166,7 @@ it('preserves uploads and rejects nested envelopes, arbitrary methods and non-co
     'guiAccountSelect', 'composerSet', 'guiCodexConfigSave', 'guiProjectSelect', 'guiCliSetPolicy']) {
     expect(isAgentCommand('request', { operation })).toBe(true);
   }
-  for (const action of ['approve', 'create', 'send', 'stop', 'queue']) {
+  for (const action of ['approve', 'create', 'send', 'sideQuestion', 'stop', 'queue']) {
     expect(isAgentCommand('request', { operation: 'cliGui', request: { action } })).toBe(true);
   }
   expect(isAgentCommand('request', { operation: 'guiTaskReview', action: 'run' })).toBe(true);

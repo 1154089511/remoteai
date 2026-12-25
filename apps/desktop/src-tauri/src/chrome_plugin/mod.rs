@@ -18,6 +18,20 @@ use std::{path::PathBuf, sync::Mutex};
 
 pub(crate) use automatic::refresh_on_startup;
 pub(crate) use install::refresh_skill;
+
+/// The local browser helper uses the same enabled Remote AI Chrome MCP identity as the GUI home.
+pub(crate) fn remote_mcp_client_id<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> std::result::Result<String, String> {
+    let home = crate::codex_home::gui_home(app)?;
+    let root = bridge_root().map_err(|error| error.to_string())?;
+    let id = config::client_id(&home);
+    let record = config::load(&root, &id).map_err(|error| error.to_string())?;
+    if !record.enabled || !install::configured(&home, true).map_err(|error| error.to_string())? {
+        return Err(BrowserError::Disabled.to_string());
+    }
+    Ok(id)
+}
 static INSTALL_CHANGES: Mutex<()> = Mutex::new(());
 
 const HOST_NAME: &str = "dev.codex_switch.chrome";

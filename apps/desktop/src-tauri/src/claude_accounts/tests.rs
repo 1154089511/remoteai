@@ -312,3 +312,129 @@ fn import_copies_authentication_to_an_isolated_profile_without_modifying_the_sou
         account("imported")
     );
 }
+
+#[test]
+fn startup_discovers_once_without_changing_source_or_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let cli = tempfile::tempdir().unwrap();
+    let sync = || discovery::import_if_changed(root.path(), cli.path()).unwrap();
+    assert!(!sync());
+    assert!(!cli.path().join(".credentials.json").exists());
+    let default = store::save_login(
+        root.path(),
+        credentials(),
+        account("default"),
+        store::LoginTarget::default(),
+    )
+    .unwrap();
+    store::select(root.path(), Some(&default)).unwrap();
+    native::apply(cli.path(), &credentials(), &account("external")).unwrap();
+    let before = native::read_credentials(cli.path()).unwrap();
+    assert!(sync());
+    assert!(!sync());
+    let entries = store::list_root(root.path()).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(store::selected(root.path()).as_ref(), Some(&default));
+    assert_eq!(native::read_credentials(cli.path()).unwrap(), before);
+    let id = &entries.iter().find(|item| !item.active).unwrap().id;
+    let profile = store::read(root.path(), id).unwrap();
+    assert_eq!(profile.revision, 1);
+    assert_ne!(profile.config_dir, cli.path());
+    store::delete(root.path(), id).unwrap();
+    assert!(!sync());
+    assert_eq!(store::list_root(root.path()).unwrap().len(), 1);
+    // Manual import remains possible after an intentional deletion.
+    store::import_directory(root.path(), cli.path()).unwrap();
+    assert_eq!(store::list_root(root.path()).unwrap().len(), 2);
+}
+
+#[test]
+fn startup_rejects_expired_or_partial_logins_and_does_not_open_unrelated_tokens() {
+    let root = tempfile::tempdir().unwrap();
+    let cli = tempfile::tempdir().unwrap();
+    let sync = || discovery::import_if_changed(root.path(), cli.path()).unwrap();
+    let mut expired = credentials();
+    expired.expires_at = 1;
+    expired.refresh_token = None;
+    native::apply(cli.path(), &expired, &account("stale")).unwrap();
+    assert!(!sync());
+    native::apply(
+        cli.path(),
+        &credentials(),
+        &json!({"accountUuid":"incomplete"}),
+    )
+    .unwrap();
+    assert!(!sync());
+    assert!(store::list_root(root.path()).unwrap().is_empty());
+
+    let other = store::save_login(
+        root.path(),
+        credentials(),
+        account("other"),
+        Default::default(),
+    )
+    .unwrap();
+    let path = root
+        .path()
+        .join("accounts")
+        .join(other)
+        .join("claude-profile.json");
+    let mut metadata = native::read_json(&path).unwrap();
+    metadata["oauth"] = Value::Null;
+    native::write_json(&path, &metadata).unwrap();
+    native::apply(cli.path(), &credentials(), &account("local")).unwrap();
+    assert!(sync());
+    assert_eq!(store::list_root(root.path()).unwrap().len(), 2);
+    assert_eq!(native::read_json(&path).unwrap(), metadata);
+}
+
+#[test]
+fn managed_cli_resolves_the_packaged_binary_across_platforms() {
+    use std::path::{Path, PathBuf};
+
+    let root = tempfile::tempdir().unwrap();
+    let package = root
+        .path()
+        .join("cli-gui/runtime/node_modules/@anthropic-ai/claude-code");
+    let bin = package.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let node = Path::new("node");
+    let resolve = || PathBuf::from(cli::command(root.path(), None, node).unwrap().get_program());
+    std::fs::write(package.join("cli.js"), []).unwrap();
+    assert_eq!(resolve(), node);
+    #[cfg(unix)]
+    {
+        std::fs::write(bin.join("claude"), []).unwrap();
+        assert_eq!(resolve(), bin.join("claude"));
+    }
+    std::fs::write(bin.join("claude.exe"), []).unwrap();
+    assert_eq!(resolve(), bin.join("claude.exe"));
+}
+
+#[test]
+fn startup_preserves_newer_managed_logins_and_detects_rotation() {
+    let root = tempfile::tempdir().unwrap();
+    let cli = tempfile::tempdir().unwrap();
+    let login = account("external");
+    let mut oauth = credentials();
+    let sync = || discovery::import_if_changed(root.path(), cli.path()).unwrap();
+    native::apply(cli.path(), &oauth, &login).unwrap();
+    assert!(sync());
+    assert!(store::selected(root.path()).is_none());
+    let id = &store::list_root(root.path()).unwrap()[0].id;
+    let directory = store::read(root.path(), id).unwrap().config_dir;
+    oauth.expires_at += 60_000;
+    native::apply(cli.path(), &oauth, &login).unwrap();
+    assert!(sync());
+    assert_eq!(store::read(root.path(), id).unwrap().revision, 2);
+    oauth.expires_at += 120_000;
+    native::apply(&directory, &oauth, &login).unwrap();
+    oauth.expires_at -= 60_000;
+    native::apply(cli.path(), &oauth, &login).unwrap();
+    assert!(!sync());
+    assert_eq!(store::read(root.path(), id).unwrap().revision, 2);
+    assert_eq!(
+        native::snapshot(&directory).unwrap().0.expires_at,
+        oauth.expires_at + 60_000
+    );
+}

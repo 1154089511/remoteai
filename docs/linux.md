@@ -6,7 +6,8 @@
 ## 安装 Linux 包
 
 从 [Releases](https://github.com/piperhex/remoteai/releases) 下载 Linux x64 安装包。
-Ubuntu 优先使用 `.deb`，无需安装 Node.js、npm 或 Rust。
+Ubuntu 优先使用 `.deb`。运行基础应用无需安装 Node.js、npm 或 Rust。
+使用 Claude GUI 或 Gemini GUI 时，服务还需要能找到 Node.js 22 或更高版本。
 下面的 `codex-switch.deb` 代表下载的文件，请替换为实际文件名；路径中有空格时保留引号。
 
 ```bash
@@ -220,6 +221,26 @@ PY
 进入网页后，可导入账号 JSON，或在“三方模型及中转”中配置服务商地址、密钥和模型。
 无桌面服务器优先使用浏览器上传账号文件；需要本机窗口或桌面应用的操作仍取决于服务器环境。
 网页中的配置和任务作用于运行 Remote AI 的服务器。
+
+### 在服务器上使用 Claude Code
+
+用浏览器打开 `csw --headless --port=18080` 提供的网页，在 Agent Hub 中选择 Claude GUI。
+首次使用时按页面提示安装 CLI。单独部署 `apps/web` 只提供前端，CLI 和账号读取都在所连接的主机上运行。
+
+- **运行环境**。服务器需要 Node.js 22 或更高版本。用服务用户运行 `command -v node` 和 `node --version`。
+  如果 Node.js 只在交互式终端可用，在上面服务的 `[Service]` 中将实际的 Node.js 所在目录加到
+  `Environment=PATH=/usr/local/bin:/usr/bin:/bin` 的最前面。首次安装 CLI 时需要访问 npm 软件源。
+- **已有登录**。启动时会检查服务用户的 Claude Code 登录。默认读取 `~/.claude.json` 和
+  `~/.claude/.credentials.json`。自定义目录要给服务设置同一个 `CLAUDE_CONFIG_DIR`。
+  使用与 CLI 登录时相同的用户和 `HOME`。只配置了 API Key 的环境不会导入 Claude 订阅账号。
+  自动导入保留当前默认账号。要用于新会话，请在账号列表中选中它。
+- **系统密钥环**。自动导入需要当前服务会话能访问已解锁的 Secret Service 密钥环。
+  仅启动 Xvfb 和 D-Bus 无法保证密钥环可用。若日志出现 `client.officialAccounts.keychainFailed`，
+  请先检查服务用户的密钥环，在可交互的会话中解锁后，确认服务能访问同一密钥环，再手动导入或重启服务。
+  不要把登录凭据或密钥环密码写进服务文件。
+- **旁问和插话**。在已有 Claude 对话中输入 `/btw 问题`，回答只显示在旁问面板。
+  任务进行时，在待发送消息旁选择“调整方向”即可插话。关闭待发送后，直接发送即可插话。
+  这些操作需要运行包含相应功能的服务端版本。更新后端后刷新网页。
 
 ### 开启代理的局域网监听
 

@@ -28,6 +28,14 @@ async function settle(root: Locator) {
     await Promise.all(animations.map(animation => animation.finished.catch(() => {})));
   });
 }
+type StyleSnapshot = Awaited<ReturnType<typeof anatomy>>['input'];
+function comparableStyle(actual: StyleSnapshot, expected: StyleSnapshot,
+  part: 'input' | 'frame' | 'send' | 'model', executionLocation: boolean) {
+  if (!executionLocation) return actual;
+  if (part === 'frame') return { ...actual, y: expected.y, height: expected.height };
+  if (part === 'input') return { ...actual, y: expected.y };
+  return actual;
+}
 for (const mode of ['local', 'remote', 'web']) {
   for (const large of [false, true]) {
     test(`${mode}: Codex and external CLI visual anatomy ${large ? 'large dark narrow' : 'default'}`, async ({ page }) => {
@@ -46,6 +54,9 @@ for (const mode of ['local', 'remote', 'web']) {
         const root = page.locator('.cli-gui-codex-content:visible');
         const input = root.locator('[contenteditable=true]:visible, textarea:visible').first();
         await expect(input).toBeVisible();
+        if (mode === 'local' && engine === 'Claude GUI') {
+          await expect(root.getByRole('button', { name: '执行位置', exact: true })).toBeVisible();
+        }
         await root.locator('[data-project-bar] button[aria-haspopup="menu"]').first().click();
         await page.getByRole('menuitemradio', { name: 'Remote AI', exact: true }).click();
         await expect(root.locator('button:visible').filter({ hasText: 'GPT-6' }).last()).toBeVisible();
@@ -54,13 +65,17 @@ for (const mode of ['local', 'remote', 'web']) {
         if (engine !== 'Codex GUI') {
           const baseline = measurements['Codex GUI'];
           for (const part of ['input', 'frame', 'send', 'model'] as const) {
-            expect(measurements[engine][part], `${mode} ${engine} ${part}`).toEqual(baseline[part]);
+            const actual = measurements[engine][part];
+            const expected = baseline[part];
+            expect(comparableStyle(actual, expected, part, mode === 'local' && engine === 'Claude GUI'),
+              `${mode} ${engine} ${part}`).toEqual(expected);
           }
           const { width: _baselineNameWidth, ...baselineVersion } = baseline.version;
           const { width: _engineNameWidth, ...engineVersion } = measurements[engine].version;
           expect(engineVersion).toEqual(baselineVersion);
-          const labels = (value: typeof baseline) => value.controls.map(control =>
-            control.label?.startsWith('访问权限：') ? '访问权限' : control.label);
+          const labels = (value: typeof baseline) => value.controls
+            .filter(control => mode !== 'local' || control.label !== '执行位置')
+            .map(control => control.label?.startsWith('访问权限：') ? '访问权限' : control.label);
           expect(labels(measurements[engine])).toEqual(labels(baseline));
         }
         const label = `${mode}-${large ? 'dark-narrow-large' : 'light-default'}-${engine.split(' ')[0].toLowerCase()}`;
@@ -71,7 +86,10 @@ for (const mode of ['local', 'remote', 'web']) {
         measurements[`${engine}:draft`] = await anatomy(root, input, selector);
         if (engine !== 'Codex GUI') {
           for (const part of ['input', 'frame', 'send', 'model'] as const) {
-            expect(measurements[`${engine}:draft`][part]).toEqual(measurements['Codex GUI:draft'][part]);
+            const actual = measurements[`${engine}:draft`][part];
+            const expected = measurements['Codex GUI:draft'][part];
+            expect(comparableStyle(actual, expected, part, mode === 'local' && engine === 'Claude GUI'))
+              .toEqual(expected);
           }
         }
         await page.screenshot({ path: resolve(evidence, `${label}-draft.png`), animations: 'disabled' });
@@ -79,7 +97,9 @@ for (const mode of ['local', 'remote', 'web']) {
         await settle(root);
         measurements[`${engine}:multiline`] = await anatomy(root, input, selector);
         if (engine !== 'Codex GUI') {
-          expect(measurements[`${engine}:multiline`].frame).toEqual(measurements['Codex GUI:multiline'].frame);
+          expect(comparableStyle(measurements[`${engine}:multiline`].frame,
+            measurements['Codex GUI:multiline'].frame, 'frame', mode === 'local' && engine === 'Claude GUI'))
+            .toEqual(measurements['Codex GUI:multiline'].frame);
         }
         await page.screenshot({ path: resolve(evidence, `${label}-multiline.png`), animations: 'disabled' });
         await input.fill('');

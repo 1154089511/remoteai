@@ -1,30 +1,27 @@
-import { isAbsolute } from 'node:path';
-import { MAX_ATTACHMENTS } from '../../../shared/conversation/attachmentTypes';
-import { externalPrompt } from '../../../shared/cli-gui/filePrompt';
+import { prepareMessage, type PreparedSend } from './message';
 import type { PaseoAgent, PaseoAgentHandle, PaseoClient } from '@getpaseo/client';
-import type { CliCatalog, CliChange, CliHistory, CliRequest, ExternalEngine } from '../../../shared/cli-gui/types';
+import type { CliCatalog, CliChange, CliHistory, CliRemoteWorkspace, CliRequest, ExternalEngine } from '../../../shared/cli-gui/types';
 import { CliQueues } from './queue';
 import { CliDirectory } from './directory';
 import { CliRuntime } from './runtime';
+import { sideQuestion } from './sideQuestion';
 import { permission, session } from './mapping';
 import { CliWorkspaces } from './workspaces';
 import { claudeAccountEnvironment, selectedClaudeAccount } from './claudeAccounts';
 import { cliRequestEffort } from '../../../shared/cli-gui/modelSelection';
-import { cliImages, CliImages } from './images';
+import { CliImages } from './images';
 import { CliImageHistory } from './imageHistory';
 import { boundedCliHistory } from '../../../shared/cli-gui/historyWindow';
 import { CliDetailTransfers } from './detailTransfers';
 import { ThreadLinks } from './threadLinks';
 import { sessionLink, switchEngine } from '../../../shared/cli-gui/threadLinks';
-
-// Only the host resolves a conversation mention. The public request has no snapshot field.
-type PreparedSend = Extract<CliRequest, { action: 'send' }> & { referenceContext?: string; phoneContext?: string };
+import { configureRemoteWorkspace, closeRemoteWorkspace as closeRemoteWorkspaceSession,
+  forwardRemoteWorkspace, remoteClaudeEnvironment } from './remoteWorkspaceBridge';
 
 const OWNERSHIP = { remoteai: 'cli-gui' };
 const HISTORY_PAGE_SIZE = 100;
-// Claude's native replay omits image-only entries. This protocol marker retains the row;
-// our saved original text is restored before presentation, including the empty string.
-const IMAGE_ONLY_PROMPT = '[image]';
+type Runtime = Pick<CliRuntime, 'root' | 'status' | 'install' | 'connect' | 'close' | 'accountBridge'>
+  & Partial<Pick<CliRuntime, 'steer'>>;
 
 export class CliService {
   private watches = new Map<string, () => void>();
@@ -40,8 +37,9 @@ export class CliService {
   private readonly queues: CliQueues;
   private readonly queued = new Map<string, ReturnType<typeof setTimeout>>();
   private closed = false;
-  constructor(readonly runtime: Pick<CliRuntime, 'root' | 'status' | 'install' | 'connect' | 'close' | 'accountBridge'>,
-    private changed: (change?: CliChange) => void) {
+  private readonly questions = new Map<string, AbortController>();
+  private readonly remoteWorkspaces = new Map<string, CliRemoteWorkspace>();
+  constructor(readonly runtime: Runtime, private changed: (change?: CliChange) => void) {
     this.directory = new CliDirectory({ session: (agent, engine) => this.session(agent, engine), changed });
     this.workspaces = new CliWorkspaces(runtime.root); this.images = new CliImages(runtime.root);
     this.imageHistory = new CliImageHistory(this.images);
@@ -53,6 +51,7 @@ export class CliService {
     if (!['claude', 'gemini'].includes(request.engine)) throw new Error('client.cliGui.invalidRequest');
     if (request.action === 'status') {
       return { ...await this.runtime.status(request.engine), directorySyncV1: true, projectDirectoryV1: true,
+        ...(request.engine === 'claude' && { steerV1: !!this.runtime.steer, sideQuestionV1: true }),
         threadSwitchV1: true, fileAttachmentsV1: true, conversationReferencesV1: true, queueV1: true };
     }
     if (request.action === 'threadLinks') return this.links.read();
@@ -83,11 +82,12 @@ export class CliService {
         return { ...await this.catalog(client, request.engine, request.cwd, false),
           currentMode: bound?.currentModeId ?? undefined };
       }
-      return this.catalog(client, request.engine, request.cwd);
+      return this.catalog(client, request.engine, request.cwd, !request.remoteTarget);
     }
     if (request.action === 'list') return this.list(client, request);
     if (request.action === 'create') return this.create(client, request);
     if (request.action === 'read') return this.read(client, request);
+    if (request.action === 'sideQuestion') return this.ask(client, request);
     if (request.action === 'image') {
       await this.owned(client, request.engine, request.id);
       return this.images.load(request.id, request.source);
@@ -95,21 +95,8 @@ export class CliService {
     if (!('id' in request)) throw new Error('client.cliGui.invalidRequest');
     return this.serialized(request.id, async () => {
       const agent = await this.owned(client, request.engine, request.id);
-      if (request.action === 'queue') {
-        if (request.command === 'queueSendNow' || request.command === 'queueFlush') {
-          if (agent.archivedAt || agent.status === 'running' || agent.pendingPermissions?.length) {
-            throw new Error('client.cliGui.busy');
-          }
-          if (request.command === 'queueSendNow') {
-            await this.queues.dispatch(request, item => this.send(agent, item, true), request.messageId);
-          } else await this.queues.edit(request);
-          await this.scheduleMessages(request.engine, request.id);
-        } else {
-          const draft = await this.queues.edit(request);
-          this.changed({ engine: request.engine, id: request.id, history: true });
-          return { draft };
-        }
-      } else if (request.action === 'send') {
+      if (request.action === 'queue') return this.queueAction(agent, request);
+      if (request.action === 'send') {
         await this.send(agent, request);
       } else if (request.action === 'stop') {
         // The public SDK reload operation interrupts the turn and preserves the native session/history.
@@ -122,10 +109,51 @@ export class CliService {
         }
         await agent.archive();
         this.watches.get(agent.id)?.(); this.watches.delete(agent.id);
+        await this.closeRemoteWorkspace(agent.id);
       } else if (request.action === 'approve') await this.approve(agent, request);
       await this.changedAgent(agent, request.engine);
       return { ok: true };
     });
+  }
+
+  private async queueAction(agent: PaseoAgentHandle, request: Extract<CliRequest, { action: 'queue' }>) {
+    const { command, engine, id, steerTurnId, messageId } = request;
+    if (steerTurnId !== undefined && (command !== 'queueSendNow' || engine !== 'claude')) {
+      throw new Error('client.cliGui.invalidRequest');
+    }
+    if (command !== 'queueSendNow' && command !== 'queueFlush') {
+      const draft = await this.queues.edit(request);
+      this.changed({ engine, id, history: true });
+      return { draft };
+    }
+    if (agent.archivedAt || agent.status === 'running' && !steerTurnId || agent.pendingPermissions?.length) {
+      throw new Error('client.cliGui.busy');
+    }
+    if (command === 'queueSendNow') {
+      if (!messageId) throw new Error('client.cliGui.invalidRequest');
+      await this.queues.dispatch(request, item => this.send(agent, { ...item, enqueue: false, steerTurnId }, true),
+        messageId);
+    } else await this.queues.edit(request);
+    await this.scheduleMessages(engine, id);
+    await this.changedAgent(agent, engine);
+    return { ok: true };
+  }
+
+  // Never hold the conversation mutation lock while the user waits for a side answer.
+  private async ask(client: PaseoClient, request: Extract<CliRequest, { action: 'sideQuestion' }>) {
+    const { id, text } = request;
+    if (request.engine !== 'claude' || typeof text !== 'string' || !text.trim()
+      || text.includes('\0') || Buffer.byteLength(text) > 16_384) throw new Error('client.cliGui.invalidRequest');
+    const agent = await this.owned(client, request.engine, id);
+    if (agent.current()?.labels.remoteaiPhoneId !== request.phone?.deviceId) {
+      throw new Error('client.cliGui.invalidRequest');
+    }
+    await this.links.assertActive(request, request.revision);
+    if (this.closed || this.questions.has(id)) throw new Error('client.cliGui.busy');
+    const controller = new AbortController();
+    this.questions.set(id, controller);
+    try { return { answer: await sideQuestion(this.runtime, agent, text.trim(), controller.signal) }; }
+    finally { this.questions.delete(id); }
   }
 
   private async switchThread(client: PaseoClient, request: Extract<CliRequest, { action: 'switchThread' }>) {
@@ -185,49 +213,41 @@ export class CliService {
   }
 
   private async send(agent: PaseoAgentHandle, request: PreparedSend, queued = false) {
-    if (agent.current()?.labels.remoteaiPhoneId !== request.phone?.deviceId
-      || (request.phone ? !request.phoneContext : request.phoneContext !== undefined)) {
-      throw new Error('client.cliGui.invalidRequest');
-    }
-    const images = cliImages(request.images);
+    const { prompt, images, attachments } = prepareMessage(agent, request);
     await this.links.assertActive(request, request.revision);
-    if (request.context && (typeof request.context !== 'string' || request.context.length > 128_000)) {
+    const { steerTurnId } = request;
+    if (steerTurnId !== undefined && (request.engine !== 'claude' || request.enqueue || request.context
+      || typeof steerTurnId !== 'string' || !steerTurnId.trim() || steerTurnId.length > 200)) {
       throw new Error('client.cliGui.invalidRequest');
     }
-    const attachments = request.attachments ?? [];
-    if (!Array.isArray(attachments) || attachments.length > MAX_ATTACHMENTS || attachments.some(item =>
-      !item || typeof item.name !== 'string' || !item.name.trim() || typeof item.path !== 'string'
-      || /[\x00-\x1f\x7f]/u.test(item.path) || (item.kind === 'conversation'
-        ? !/^codex-thread:\/\/[^/\\]{1,200}$/u.test(item.path) || item.data !== undefined
-        : !isAbsolute(item.path)))) throw new Error('client.cliGui.invalidRequest');
-    const files = attachments.filter(item => item.kind !== 'conversation');
-    if (files.length !== attachments.length) {
-      if (typeof request.referenceContext !== 'string' || !request.referenceContext.trim()
-        || request.referenceContext.length > 400_000) throw new Error('client.cliGui.historyFailed');
-    } else if (request.referenceContext !== undefined) throw new Error('client.cliGui.invalidRequest');
-    if (typeof request.text !== 'string' || (!request.text.trim() && !images.length && !attachments.length)
-      || request.text.length > 1_000_000 || typeof request.messageId !== 'string'
-      || !request.messageId.trim() || request.messageId.length > 200) throw new Error('client.cliGui.invalidRequest');
-    if (agent.archivedAt || agent.pendingPermissions?.length) throw new Error('client.cliGui.busy');
-    const message = externalPrompt(request.text, files);
     if (!queued && request.enqueue) {
       await this.queues.add(request);
       await this.scheduleMessages(request.engine, request.id);
       return;
     }
-    if (agent.status === 'running' || (!queued && (await this.queues.items(request)).length)) {
+    if (!steerTurnId && (agent.status === 'running' || (!queued && (await this.queues.items(request)).length))) {
       throw new Error('client.cliGui.busy');
     }
     await this.watch(agent);
-    await this.configureMessage(agent, request);
-    if (images.length || attachments.length || request.context
-      || request.phoneContext || await this.images.has(request.id)) {
-      const ordinal = await this.imageHistory.nextOrdinal(agent);
-      await this.images.save(request.id, request.messageId,
+    const persist = images.length || attachments.length || request.context
+      || request.phoneContext || await this.images.has(request.id);
+    const ordinal = persist ? await this.imageHistory.nextOrdinal(agent) : undefined;
+    const save = async () => {
+      if (ordinal) await this.images.save(request.id, request.messageId,
         { text: request.text, images: request.images ?? [], attachments: request.attachments }, ordinal);
+    };
+    if (steerTurnId) {
+      if (!this.runtime.steer || agent.status !== 'running' || agent.activeTurn?.turnId !== steerTurnId
+        || agent.pendingPermissions?.length) throw new Error('client.cliGui.steerUnavailable');
+      await this.runtime.steer(agent.id, steerTurnId, images.length
+        ? [{ type: 'text', text: prompt }, ...images.map(image => ({ type: 'image' as const, ...image }))]
+        : prompt, request.messageId);
+      // A rejected steer must not reserve the next user ordinal. Never retry an accepted delivery.
+      await save().catch(() => console.error('Failed to save CLI steering attachment metadata'));
+      return;
     }
-    const text = request.engine === 'claude' && !message.trim() && images.length ? IMAGE_ONLY_PROMPT : message;
-    const prompt = [text, request.referenceContext, request.context, request.phoneContext].filter(Boolean).join('\n');
+    await this.configureMessage(agent, request);
+    await save();
     await agent.send(prompt, { messageId: request.messageId, ...(images.length ? { images } : {}) });
   }
 
@@ -277,13 +297,22 @@ export class CliService {
   }
 
   private async session(agent: PaseoAgent, engine: ExternalEngine) {
+    const localCwd = agent.labels.remoteaiLocalCwd;
+    const cwd = await this.workspaces.display(typeof localCwd === 'string' ? localCwd : agent.cwd);
     if (agent.labels.remoteaiClaudeAccount) {
-      return { ...session(agent, engine), cwd: await this.workspaces.display(agent.cwd) };
+      return { ...session(agent, engine), cwd };
     }
     const bridge = await this.runtime.accountBridge();
     const route = bridge.selection(agent.labels.remoteaiRoute);
     return { ...session(agent, engine), ...(route ?? {}), metricsSessionId: agent.labels.remoteaiRoute,
-      cwd: await this.workspaces.display(agent.cwd) };
+      cwd };
+  }
+
+  private async closeRemoteWorkspace(id: string) {
+    const context = this.remoteWorkspaces.get(id);
+    if (!context) return;
+    await closeRemoteWorkspaceSession(context);
+    this.remoteWorkspaces.delete(id);
   }
 
   private async serialized(id: string, work: () => Promise<unknown>) {
@@ -333,8 +362,15 @@ export class CliService {
   }
 
   private async create(client: PaseoClient, request: Extract<CliRequest, { action: 'create' }>) {
+    const target = request.remoteTarget;
+    const remoteWorkspace = request.remoteWorkspace;
+    if (Boolean(target) !== Boolean(remoteWorkspace)
+      || (target && remoteWorkspace && (target.profileId !== remoteWorkspace.profileId
+        || target.profileRevision !== remoteWorkspace.profileRevision))) {
+      throw new Error('client.cliGui.invalidRequest');
+    }
     const discoveryCwd = await this.workspaces.directory(request.cwd);
-    const catalog = await this.catalog(client, request.engine, discoveryCwd);
+    const catalog = await this.catalog(client, request.engine, discoveryCwd, !remoteWorkspace);
     const chosen = catalog.models.find(model => model.id === request.model);
     if (!chosen
       || request.mode && !catalog.modes.some(mode => mode.id === request.mode)) {
@@ -343,7 +379,8 @@ export class CliService {
     const effort = cliRequestEffort(chosen, request.effort);
     const labels = { ...OWNERSHIP, ...(request.backing && { remoteaiBacking: '1' }),
       ...(request.phone && { remoteaiPhoneId: request.phone.deviceId }) };
-    const binding = request.engine === 'claude' ? await selectedClaudeAccount(this.runtime.root) : null;
+    const binding = !remoteWorkspace && request.engine === 'claude'
+      ? await selectedClaudeAccount(this.runtime.root) : null;
     if (binding) {
       const agent = await client.agents.create({ cwd: await this.workspaces.directory(request.cwd, true),
         labels: { ...labels, remoteaiClaudeAccount: binding.id }, env: claudeAccountEnvironment(binding),
@@ -360,12 +397,38 @@ export class CliService {
     const nativeModel = nativeModels.find(model => model.isDefault)?.id ?? nativeModels[0]?.id;
     if (!nativeModel) throw new Error('client.cliGui.unavailable');
     // CLI model aliases stay native; the private bridge selects the actual account model.
-    const cwd = await this.workspaces.directory(request.cwd, true);
+    const localCwd = await this.workspaces.directory(request.cwd, true);
+    // Paseo runs on this computer and validates its cwd locally. The remote Claude proxy uses
+    // remoteWorkspace.remoteCwd after it opens the SSH channel to the VM.
+    const cwd = localCwd;
+    let agentEnvironment = bridge.environment(request.engine, routeId);
+    if (remoteWorkspace) {
+      if (request.engine !== 'claude') throw new Error('client.cliGui.invalidRequest');
+      const environment = bridge.environment('claude', routeId);
+      let accountBridgePort: number;
+      try {
+        const endpoint = new URL(environment.ANTHROPIC_BASE_URL);
+        if (endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1'
+          || endpoint.username || endpoint.password) throw new Error();
+        accountBridgePort = Number(endpoint.port);
+      } catch { throw new Error('client.cliGui.accountUnavailable'); }
+      if (!Number.isInteger(accountBridgePort) || accountBridgePort < 1 || accountBridgePort > 65535) {
+        throw new Error('client.cliGui.accountUnavailable');
+      }
+      const remotePort = await forwardRemoteWorkspace(remoteWorkspace, accountBridgePort);
+      const remoteEnvironment = remoteClaudeEnvironment(environment, remoteWorkspace, remotePort);
+      await configureRemoteWorkspace(remoteWorkspace, remoteEnvironment);
+      agentEnvironment = { REMOTEAI_REMOTE_WORKSPACE_CONTEXT: JSON.stringify(remoteWorkspace) };
+    }
     const agent = await client.agents.create({ cwd,
-      labels: { ...labels, remoteaiRoute: routeId }, env: bridge.environment(request.engine, routeId),
+      labels: { ...labels, remoteaiRoute: routeId,
+        ...(remoteWorkspace && { remoteaiLocalCwd: localCwd,
+          remoteaiProfileId: remoteWorkspace.profileId,
+          remoteaiProfileRevision: String(remoteWorkspace.profileRevision) }) }, env: agentEnvironment,
       config: { provider: `${request.engine}/${nativeModel}`, modeId: request.mode } });
     const snapshot = await agent.refresh();
     if (!snapshot) throw new Error('client.cliGui.connectionFailed');
+    if (remoteWorkspace) this.remoteWorkspaces.set(agent.id, remoteWorkspace);
     await this.watch(agent);
     await this.changedAgent(agent, request.engine);
     return this.session(snapshot.agent, request.engine);
@@ -420,12 +483,21 @@ export class CliService {
 
   async close() {
     this.closed = true;
+    for (const question of this.questions.values()) question.abort();
     for (const timer of this.queued.values()) clearTimeout(timer);
     this.queued.clear();
     this.detailTransfers.close();
     this.directory.close();
     for (const unsubscribe of this.watches.values()) unsubscribe();
     this.watches.clear();
-    await this.runtime.close();
+    try { await this.runtime.close(); }
+    finally {
+      const contexts = [...this.remoteWorkspaces.entries()];
+      this.remoteWorkspaces.clear();
+      for (const [id, context] of contexts) {
+        try { await closeRemoteWorkspaceSession(context); }
+        catch (error) { console.error('Remote CLI workspace cleanup failed', id, error); }
+      }
+    }
   }
 }

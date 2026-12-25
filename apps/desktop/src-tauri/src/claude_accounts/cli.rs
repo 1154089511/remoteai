@@ -29,13 +29,13 @@ pub(super) struct Identity {
 /// Resolve only CLI binaries or the npm package's documented executable; never Claude Desktop.
 pub(super) fn command(root: &Path, directory: Option<&Path>, node: &Path) -> Result<Command> {
     let package = root.join("cli-gui/runtime/node_modules/@anthropic-ai/claude-code");
-    let native = package.join(if cfg!(windows) {
-        "bin/claude.exe"
-    } else {
-        "bin/claude"
-    });
+    // Recent npm packages also install the native Linux/macOS binary as bin/claude.exe.
+    let native = package.join("bin/claude.exe");
+    let legacy = package.join("bin/claude");
     let mut command = if native.is_file() {
         Command::new(native)
+    } else if cfg!(unix) && legacy.is_file() {
+        Command::new(legacy)
     } else if package.join("cli.js").is_file() {
         let mut command = Command::new(node);
         command.arg(package.join("cli.js"));

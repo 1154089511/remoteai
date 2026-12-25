@@ -170,6 +170,20 @@ pub(crate) fn agent_ssh_profiles<R: Runtime>(
     super::execution::retry_sync(|| session.profiles(app))
 }
 
+/// Resolve only a saved, revision-matched SSH profile and keep its credentials in Rust memory.
+pub(crate) fn agent_ssh_connection<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    id: &str,
+    revision: u64,
+) -> Result<Connect, ProfileError> {
+    let session = session(app)?;
+    let target = Target {
+        id: id.to_owned(),
+        revision,
+    };
+    session.prepare(app, &target).map(|(request, _)| request)
+}
+
 fn authenticated_connection(
     profile: SshProfile,
     secret: SshCredentials,

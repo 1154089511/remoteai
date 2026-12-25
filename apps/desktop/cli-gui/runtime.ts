@@ -1,9 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { delimiter, dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { homedir } from 'node:os';
 import { createPaseoClient, type PaseoClient } from '@getpaseo/client';
+import type { AgentPromptInput } from '@getpaseo/protocol/agent-types';
 import { cliVersion, managedCommand, CLI_PACKAGES } from './version';
 import { installPackages } from './npm';
 import { AccountBridge } from './bridge';
@@ -15,6 +16,11 @@ export const RUNTIME_VERSION = '0.15.4';
 interface Daemon {
   start(): Promise<void>; stop(): Promise<void>;
   getListenTarget(): { type: string; port?: number } | null;
+  agentManager?: {
+    getAgent(id: string): { activeForegroundTurnId?: string | null; activeTurnId?: string | null } | null;
+    steerAgentRun(id: string, prompt: AgentPromptInput, options: { clientMessageId: string }):
+      Promise<{ status: 'accepted' | 'unavailable' }>;
+  };
 }
 // Only the documented server exports cross the dynamic, independently installed runtime boundary.
 interface ServerModule {
@@ -102,6 +108,18 @@ export class CliRuntime {
     });
   }
 
+  /** The regular send-with-steering option may interrupt and replace an unsteerable turn. */
+  async steer(id: string, turnId: string, prompt: AgentPromptInput, messageId: string) {
+    const manager = this.daemon?.agentManager;
+    const agent = manager?.getAgent(id);
+    if (!manager || !agent || (agent.activeForegroundTurnId ?? agent.activeTurnId) !== turnId) {
+      throw new Error('client.cliGui.steerUnavailable');
+    }
+    // No await between checking the turn and the manager capturing it for its own admission check.
+    const result = await manager.steerAgentRun(id, prompt, { clientMessageId: messageId }).catch(() => undefined);
+    if (result?.status !== 'accepted') throw new Error('client.cliGui.steerUnavailable');
+  }
+
   accountBridge(): Promise<AccountBridge> {
     return this.bridge ??= (async () => {
       const url = process.env.REMOTEAI_GUI_PROXY_URL;
@@ -120,12 +138,15 @@ export class CliRuntime {
     const bridge = await this.accountBridge();
     const claudeCommand = await managedCommand(this.root, 'claude');
     const geminiCommand = await managedCommand(this.root, 'gemini') ?? ['gemini'];
+    const claudeProxyCommand = [process.execPath, fileURLToPath(import.meta.url), this.root, '--remoteai-claude'];
     // This home belongs exclusively to Remote AI; users' Paseo and CLI configuration stays independent.
     await writeFile(join(home, 'config.json'), JSON.stringify({
       daemon: { listen: '127.0.0.1:0', relay: { enabled: false }, mcp: { enabled: false, injectIntoAgents: false } },
       agents: { providers: { codex: { enabled: false }, copilot: { enabled: false }, opencode: { enabled: false },
         pi: { enabled: false }, omp: { enabled: false }, claude: { enabled: true,
-          ...(claudeCommand ? { command: claudeCommand } : {}), env: bridge.environment('claude') },
+          command: claudeProxyCommand,
+          env: { ...bridge.environment('claude'),
+            REMOTEAI_LOCAL_CLAUDE_COMMAND: JSON.stringify(claudeCommand ?? ['claude']) } },
         gemini: { extends: 'acp', command: [...geminiCommand, '--acp'], label: 'Gemini CLI',
           env: bridge.environment('gemini') } } },
       features: { webUi: { enabled: false }, dictation: { enabled: false }, voiceMode: { enabled: false } },

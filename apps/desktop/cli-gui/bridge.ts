@@ -14,12 +14,23 @@ const BODY_LIMIT = 20 * 1024 * 1024;
 /** No upstream credentials leave Rust. CLIs receive only this private loopback credential. */
 export class AccountBridge {
   private saved: SavedBridge = { port: 0, token: randomBytes(32).toString('hex'), routes: {} };
+  private readonly temporary = new Map<string, Route>();
   private server = createServer((request, response) => { void this.handle(request, response); });
   private saving: Promise<void> = Promise.resolve();
   private starting?: Promise<void>;
   constructor(private root: string, private upstream: { url: string; token: string }) {}
   get url() { return `http://127.0.0.1:${this.saved.port}`; }
   selection(id: string) { return Object.hasOwn(this.saved.routes, id) ? this.saved.routes[id] : undefined; }
+
+  /** Keep side questions off both the persistent routing table and the main upstream session. */
+  async withSideRoute<T>(source: string, run: (env: Record<string, string>) => Promise<T>) {
+    const route = this.selection(source);
+    if (!route) throw new Error('client.cliGui.accountUnavailable');
+    const id = randomUUID();
+    this.temporary.set(id, route);
+    try { return await run(this.environment('claude', id)); }
+    finally { this.temporary.delete(id); }
+  }
 
   start() {
     return this.starting ??= this.bind().catch(error => { this.starting = undefined; throw error; });
@@ -118,7 +129,7 @@ export class AccountBridge {
       const url = new URL(request.url ?? '/', this.url);
       if (!this.authorized(request, url)) { response.writeHead(401).end(); return; }
       const [, id, engine, ...parts] = url.pathname.split('/');
-      const route = Object.hasOwn(this.saved.routes, id) ? this.saved.routes[id] : undefined;
+      const route = this.selection(id) ?? (engine === 'claude' && this.temporary.get(id));
       if (!route || !['claude', 'gemini'].includes(engine) || request.method !== 'POST') {
         response.writeHead(404).end(); return;
       }

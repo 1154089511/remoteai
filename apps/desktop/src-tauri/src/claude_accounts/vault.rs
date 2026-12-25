@@ -8,11 +8,43 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 #[cfg(not(test))]
+const SERVICE: &str = "remoteai.claude-accounts";
+#[cfg(not(test))]
+const USERNAME: &str = "encryption-v1";
+
+/// The keyring backend can request an interactive unlock even during a read. Background
+/// discovery must skip a locked collection, especially on a host with no visible display.
+#[cfg(all(target_os = "linux", not(test)))]
+pub(super) fn check_discovery_access() -> Result<()> {
+    use secret_service::{blocking::SecretService, EncryptionType};
+    use std::collections::HashMap;
+
+    let service = SecretService::connect(EncryptionType::Dh).map_err(|_| Error::Keychain)?;
+    let items = service
+        .search_items(HashMap::from([
+            ("service", SERVICE),
+            ("username", USERNAME),
+        ]))
+        .map_err(|_| Error::Keychain)?;
+    if !items.locked.is_empty() || items.unlocked.len() > 1 {
+        return Err(Error::Keychain);
+    }
+    if items.unlocked.is_empty() {
+        let collection = service
+            .get_default_collection()
+            .map_err(|_| Error::Keychain)?;
+        if collection.is_locked().map_err(|_| Error::Keychain)? {
+            return Err(Error::Keychain);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
 fn key() -> Result<Zeroizing<[u8; 32]>> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().map_err(|_| Error::Busy)?;
-    let entry = keyring::Entry::new("remoteai.claude-accounts", "encryption-v1")
-        .map_err(|_| Error::Keychain)?;
+    let entry = keyring::Entry::new(SERVICE, USERNAME).map_err(|_| Error::Keychain)?;
     match entry.get_password() {
         Ok(encoded) => {
             let encoded = Zeroizing::new(encoded);

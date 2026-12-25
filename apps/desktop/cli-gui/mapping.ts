@@ -8,6 +8,7 @@ export function session(agent: PaseoAgent, engine: ExternalEngine): CliSession {
     ...(agent.labels.remoteaiBacking === '1' && { backing: true }),
     ...(agent.labels.remoteaiPhoneId && { phoneId: agent.labels.remoteaiPhoneId }),
     ...(agent.labels.remoteaiClaudeAccount && { fixedModel: true }),
+    ...(engine === 'claude' && agent.activeTurn && { activeTurnId: agent.activeTurn.turnId }),
     status: agent.status, updatedAt: agent.updatedAt, archived: Boolean(agent.archivedAt),
     permissions: agent.pendingPermissions.map(permission) };
 }

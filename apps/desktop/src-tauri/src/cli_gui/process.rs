@@ -19,11 +19,13 @@ use tokio::{
 
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(55);
+const REMOTE_WORKSPACE_TIMEOUT: Duration = Duration::from_secs(180);
 type Pending = HashMap<u64, oneshot::Sender<Result<Value>>>;
 
 pub(super) struct Client {
     writer: Mutex<ChildStdin>,
-    _shutdown: oneshot::Sender<()>,
+    shutdown: Mutex<Option<oneshot::Sender<()>>>,
+    finished: Mutex<Option<oneshot::Receiver<()>>>,
     pending: Mutex<Pending>,
     next_id: AtomicU64,
     alive: AtomicBool,
@@ -101,6 +103,7 @@ impl Client {
         let writer = process.stdin.take().ok_or(Error::Startup)?;
         let stdout = process.stdout.take().ok_or(Error::Startup)?;
         let (shutdown, stopped) = oneshot::channel::<()>();
+        let (finished, completed) = oneshot::channel::<()>();
         tokio::spawn(async move {
             #[cfg(windows)]
             let _job = job;
@@ -114,10 +117,12 @@ impl Client {
                         && process.kill().await.is_err() { eprintln!("CLI worker shutdown failed"); }
                 }
             }
+            let _ = finished.send(());
         });
         let client = Arc::new(Self {
             writer: Mutex::new(writer),
-            _shutdown: shutdown,
+            shutdown: Mutex::new(Some(shutdown)),
+            finished: Mutex::new(Some(completed)),
             pending: Mutex::default(),
             next_id: AtomicU64::new(1),
             alive: AtomicBool::new(true),
@@ -126,14 +131,31 @@ impl Client {
         Ok(client)
     }
 
+    pub(super) async fn shutdown(&self) {
+        if let Some(shutdown) = self.shutdown.lock().await.take() {
+            let _ = shutdown.send(());
+        }
+        let mut writer = self.writer.lock().await;
+        let _ = writer.shutdown().await;
+        drop(writer);
+        if let Some(finished) = self.finished.lock().await.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(120), finished).await;
+        }
+    }
+
     pub(super) async fn request(&self, request: Request) -> Result<Value> {
+        let timeout = if request.is_remote_workspace_create() {
+            REMOTE_WORKSPACE_TIMEOUT
+        } else {
+            REQUEST_TIMEOUT
+        };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (send, receive) = oneshot::channel();
         self.pending.lock().await.insert(id, send);
         let mut bytes = serde_json::to_vec(&json!({"id": id, "request": request}))
             .map_err(|_| Error::Invalid)?;
         bytes.push(b'\n');
-        let written = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let written = tokio::time::timeout(timeout, async {
             self.writer.lock().await.write_all(&bytes).await
         })
         .await;
@@ -141,7 +163,7 @@ impl Client {
             self.pending.lock().await.remove(&id);
             return Err(Error::Connection);
         }
-        let result = tokio::time::timeout(REQUEST_TIMEOUT, receive).await;
+        let result = tokio::time::timeout(timeout, receive).await;
         self.pending.lock().await.remove(&id);
         result
             .map_err(|_| Error::Connection)?

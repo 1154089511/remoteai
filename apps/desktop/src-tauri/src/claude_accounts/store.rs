@@ -83,11 +83,50 @@ pub(super) struct LoginTarget<'a> {
     pub expected: Option<&'a str>,
 }
 
+pub(super) struct LoginDestination {
+    pub previous: Option<Profile>,
+    pub directory: Option<PathBuf>,
+}
+
 pub(super) fn save_login(
     root: &Path,
     oauth: Credentials,
     account: Value,
     target: LoginTarget<'_>,
+) -> Result<String> {
+    let _guard = MUTATION.lock().map_err(|_| Error::Busy)?;
+    let previous = if let Some(id) = target.expected {
+        Some(read(root, id)?)
+    } else {
+        matching_profile(root, &account)?
+    };
+    let destination = LoginDestination {
+        previous,
+        directory: target.directory,
+    };
+    persist_login(root, oauth, account, destination)
+}
+
+pub(super) fn matching_profile(root: &Path, account: &Value) -> Result<Option<Profile>> {
+    // Comparing identities does not require decrypting every other saved credential at startup.
+    for id in profile_ids(root)? {
+        let metadata = native::read_json(&profile_path(root, &id)?)?;
+        if native::same_account(&metadata["oauthAccount"], account) {
+            return read(root, &id).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// The caller holds MUTATION from identity matching through the profile write.
+pub(super) fn persist_login(
+    root: &Path,
+    oauth: Credentials,
+    account: Value,
+    LoginDestination {
+        previous,
+        directory,
+    }: LoginDestination,
 ) -> Result<String> {
     if ["accountUuid", "organizationUuid", "emailAddress"]
         .iter()
@@ -99,14 +138,6 @@ pub(super) fn save_login(
     {
         return Err(Error::SignedOut);
     }
-    let _guard = MUTATION.lock().map_err(|_| Error::Busy)?;
-    let previous = if let Some(id) = target.expected {
-        Some(read(root, id)?)
-    } else {
-        profiles(root)?
-            .into_iter()
-            .find(|profile| native::same_account(&profile.oauth_account, &account))
-    };
     if previous
         .as_ref()
         .is_some_and(|profile| !native::same_account(&profile.oauth_account, &account))
@@ -120,7 +151,7 @@ pub(super) fn save_login(
     let config_dir = previous
         .as_ref()
         .map(|value| value.config_dir.clone())
-        .or(target.directory)
+        .or(directory)
         .unwrap_or_else(|| root.join("claude-profiles").join(&id));
     let profile = Profile {
         id: id.clone(),
@@ -171,10 +202,13 @@ pub(super) fn delete(root: &Path, id: &str) -> Result<()> {
         return Err(Error::Busy);
     }
     // Running CLI sessions retain their native profile and history; deletion removes the saved credential snapshot.
-    fs::remove_file(profile_path(root, id)?).map_err(|_| Error::Storage)
+    let path = profile_path(root, id)?;
+    let metadata = native::read_json(&path)?;
+    super::discovery::remember_deletion(root, &metadata["oauthAccount"])?;
+    fs::remove_file(path).map_err(|_| Error::Storage)
 }
 
-fn profiles(root: &Path) -> Result<Vec<Profile>> {
+fn profile_ids(root: &Path) -> Result<Vec<String>> {
     let accounts = root.join("accounts");
     if !accounts.exists() {
         return Ok(Vec::new());
@@ -184,26 +218,17 @@ fn profiles(root: &Path) -> Result<Vec<Profile>> {
         let entry = entry.map_err(|_| Error::Storage)?;
         let id = entry.file_name().to_string_lossy().into_owned();
         if is_claude_id(&id) && entry.path().join(PROFILE_FILE).is_file() {
-            profiles.push(read(root, &id)?);
+            profiles.push(id);
         }
     }
     Ok(profiles)
 }
 
 pub(super) fn list_root(root: &Path) -> Result<Vec<AccountSummary>> {
-    let directory = root.join("accounts");
-    if !directory.exists() {
-        return Ok(Vec::new());
-    }
-    let mut accounts = Vec::new();
-    for entry in fs::read_dir(directory).map_err(|_| Error::Storage)? {
-        let entry = entry.map_err(|_| Error::Storage)?;
-        let id = entry.file_name().to_string_lossy().into_owned();
-        if is_claude_id(&id) && entry.path().join(PROFILE_FILE).is_file() {
-            accounts.push(summary(root, metadata(root, &id)?)?);
-        }
-    }
-    Ok(accounts)
+    profile_ids(root)?
+        .into_iter()
+        .map(|id| summary(root, metadata(root, &id)?))
+        .collect()
 }
 
 pub(crate) fn list(paths: &Paths) -> std::result::Result<Vec<AccountSummary>, String> {

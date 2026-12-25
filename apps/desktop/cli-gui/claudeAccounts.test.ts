@@ -5,9 +5,13 @@ import { tmpdir } from 'node:os';
 import type { PaseoAgent, PaseoAgentHandle, PaseoClient } from '@getpaseo/client';
 import { claudeAccountEnvironment, selectedClaudeAccount } from './claudeAccounts';
 import { CliService } from './service';
+import { sideQuestion } from './sideQuestion';
 
 const directories: string[] = [];
-afterEach(async () => { await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true })));
+});
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'remoteai-claude-test-')); directories.push(root);
@@ -19,6 +23,88 @@ async function fixture() {
     oauth: { encrypted: 'mock-ciphertext-not-a-token' } }));
   return { root, id, directory, runtimeRoot: join(root, 'cli-gui') };
 }
+
+async function questionFixture() {
+  const { root, id, directory, runtimeRoot } = await fixture();
+  const pkg = join(runtimeRoot, 'runtime/node_modules/@anthropic-ai/claude-code');
+  await mkdir(pkg, { recursive: true });
+  await writeFile(join(pkg, 'package.json'), JSON.stringify({ bin: { claude: 'cli.cjs' } }));
+  await writeFile(join(pkg, 'cli.cjs'), `
+    const input = require('node:fs').readFileSync(0, 'utf8');
+    if (input === 'error') { console.error('Sensitive CLI diagnostics'); process.exit(1); }
+    const result = JSON.stringify({
+      args: process.argv.slice(2), input, directory: process.env.CLAUDE_CONFIG_DIR, cwd: process.cwd(),
+      auth: process.env.ANTHROPIC_AUTH_TOKEN, proxy: process.env.REMOTEAI_GUI_PROXY_TOKEN,
+      url: process.env.REMOTEAI_GUI_PROXY_URL, history: process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY,
+    });
+    console.log(JSON.stringify({ result }));
+  `);
+  await writeFile(join(root, 'claude-selection.json'), '{"id":null}');
+  const runtime = { root: runtimeRoot, accountBridge: vi.fn(async () => { throw new Error('Wrong account'); }) };
+  const sessionId = 'b9c58163-0ac1-484f-9431-fb8f0e821610';
+  const snapshot = { provider: 'claude', cwd: root, model: 'sonnet', labels: {
+    remoteaiClaudeAccount: id, remoteaiLocalCwd: undefined as string | undefined },
+    persistence: { sessionId } };
+  const refetch = vi.fn();
+  const agent = { current: () => snapshot, timeline: { refetch } } as unknown as PaseoAgentHandle;
+  const ask = (text: string) => sideQuestion(runtime, agent, text, new AbortController().signal);
+  return { ask, snapshot, refetch, sessionId, directory };
+}
+
+it('forks the original login and session without persisting a prompt or inheriting proxy credentials', async () => {
+  const { ask, refetch, sessionId, directory } = await questionFixture();
+  vi.stubEnv('REMOTEAI_GUI_PROXY_TOKEN', 'private');
+  vi.stubEnv('REMOTEAI_GUI_PROXY_URL', 'http://127.0.0.1');
+  vi.stubEnv('ANTHROPIC_AUTH_TOKEN', 'private');
+  const input = 'what changed? & $HOME';
+  const result = JSON.parse(await ask(input));
+  expect(result).toMatchObject({ directory, history: '1', input });
+  expect(result.auth).toBeFalsy();
+  expect(result).not.toHaveProperty('proxy');
+  expect(result).not.toHaveProperty('url');
+  expect(result.args).not.toContain(input);
+  expect(result.args).toEqual(expect.arrayContaining(['--no-session-persistence', '--safe-mode', '--tools', '',
+    '--strict-mcp-config', '--disable-slash-commands', '--model', 'sonnet', '--resume', sessionId, '--fork-session']));
+  expect(refetch).not.toHaveBeenCalled();
+  await expect(ask('error')).rejects.toThrow(/^client\.cliGui\.requestFailed$/);
+});
+
+it('uses only bounded visible messages when the first turn has no native session ID yet', async () => {
+  const { ask, snapshot, refetch } = await questionFixture();
+  snapshot.persistence.sessionId = '';
+  refetch.mockResolvedValue({ agent: snapshot, entries: [
+    { item: { type: 'assistant_message', text: 'a'.repeat(40_000) } },
+    { item: { type: 'user_message', text: 'Hi<codex_gui_conversation_context>private</codex_gui_conversation_context>' } },
+    { item: { type: 'tool_call', text: 'private' } }, { item: { type: 'reasoning', text: 'private' } },
+    { item: { type: 'assistant_message', text: 'Hello' } },
+  ] });
+  const result = JSON.parse(await ask('Explain'));
+  expect(result.args).not.toContain('--resume');
+  expect(JSON.parse(result.input)).toEqual({ question: 'Explain', referenceMessages: [
+    { role: 'assistant', text: 'a'.repeat(31_993) }, { role: 'user', text: 'Hi' }, { role: 'assistant', text: 'Hello' },
+  ] });
+});
+
+it('uses the local project and projected transcript for side questions on a remote Claude session', async () => {
+  const { ask, snapshot, refetch, sessionId } = await questionFixture();
+  const remoteCwd = '/home/ubuntu/.remoteai/cli-gui/workspaces/remote-project';
+  snapshot.cwd = remoteCwd;
+  snapshot.labels.remoteaiLocalCwd = snapshot.cwd === remoteCwd ? process.cwd() : undefined;
+  refetch.mockResolvedValue({ agent: snapshot, entries: [
+    { item: { type: 'user_message', text: 'Review the patch.' } },
+    { item: { type: 'assistant_message', text: 'I am checking the remote workspace.' } },
+  ] });
+
+  const result = JSON.parse(await ask('What is the next risk?'));
+  expect(result.cwd).toBe(process.cwd());
+  expect(result.args).not.toContain('--resume');
+  expect(result.args).not.toContain(sessionId);
+  expect(JSON.parse(result.input)).toEqual({ question: 'What is the next risk?', referenceMessages: [
+    { role: 'user', text: 'Review the patch.' },
+    { role: 'assistant', text: 'I am checking the remote workspace.' },
+  ] });
+  expect(refetch).toHaveBeenCalledOnce();
+});
 
 it('reads only the selected isolated profile and clears inherited proxy authentication', async () => {
   const data = await fixture();

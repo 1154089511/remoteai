@@ -34,10 +34,28 @@ are shown as unavailable. Archived conversations are read-only.
   as files. With `conversationReferencesV1`, the host retrieves recent public messages of explicitly
   selected Codex conversations without resuming them. The transcript retains the reference label.
   Provider-specific references that cannot be represented are rejected with the draft intact.
-- On hosts with `queueV1`, follow-ups to Claude and Gemini wait on the computer for an idle session.
+- On hosts with `queueV1`, follow-ups to Claude and Gemini normally wait on the computer for an idle session.
   They can be reordered, edited or removed. The worker stores a claim before dispatch and pauses after a
   failed delivery, stop or worker restart. Check the transcript before explicitly resuming a paused queue.
-  Live steering remains specific to providers that support it.
+
+## Claude questions and live instructions
+
+In an existing Claude conversation, use the question bubble next to the composer or choose the side
+question in the mobile **+** menu. You can also type `/btw` followed by a question. The question uses
+the active conversation's account and context. Closing the panel keeps its current answer until you
+switch conversations. Text-only questions run independently of the main turn, approvals and queue.
+They use a separate model request and may count towards the account's usage.
+
+On a host advertising `sideQuestionV1`, the worker forks the native Claude session with tools and
+persistence disabled. If the first turn has no native session ID yet, it supplies recent visible
+messages to a temporary CLI process. The worker resolves the account and session on the host.
+
+On a host advertising `steerV1`, select **Move direction** on a queued message to send it into
+Claude's running turn. Turning off message queueing sends new instructions directly while Claude is
+working. Each request names the expected turn. If that turn ends or the provider cannot accept the
+instruction, the draft stays available for review. The worker uses `steerAgentRun` to avoid the SDK's
+interrupt-and-replace fallback. Approval requests still need a response. Older hosts retain their
+existing queue behavior.
 
 ## Setup
 
@@ -62,15 +80,44 @@ separate Anthropic or Google login sessions. Existing CLI authentication files a
 
 ## Accounts and models
 
-Both engines use the existing GUI account selection, including internal accounts, third-party providers and
+Claude can use a [native Claude Code account](claude-code-accounts.md). Startup discovery adds the local
+login to the account list without changing the default. Selecting it binds new Claude conversations
+to the corresponding isolated profile. Existing conversations keep their original route and model.
+
+By default, both engines use the GUI account selection, including internal accounts, third-party providers and
 aggregate providers. The GUI account catalog supplies the model and reasoning options. Switching accounts
 invalidates the catalog. Each message validates the selected model before execution.
 
-The worker gives each CLI a private loopback endpoint and credential. Actual account credentials stay in
+For GUI account routes, the worker gives each CLI a private loopback endpoint and credential. Actual account credentials stay in
 Rust. Claude Messages and Gemini GenerateContent requests enter the existing GUI Responses forwarding path,
 which retains account switching, quota handling, provider protocol conversion and token-usage capture.
 The CLI's native model alias does not choose the upstream model. A persisted conversation route stores the
 actual selected model and reasoning setting, and survives worker restarts.
+
+## Run a new Claude conversation on an SSH host
+
+In the desktop composer, choose **Run on** before sending the first message. **This computer** keeps the
+existing local behavior. Selecting a saved SSH profile starts the new Claude process on that host and keeps
+the selected project on this computer. Existing conversations keep the execution location they were created
+with; changing the picker only affects a new conversation.
+
+The desktop opens an authenticated SSH connection using the saved host fingerprint. It starts a loopback-only
+WebDAV server for the selected local project, then requests reverse SSH forwards for that project, the local
+account bridge and the local Chrome MCP helper. The Ubuntu host mounts the project with `davfs2` and runs
+Claude Code from that mount. File reads and writes go through that mount to the selected project on this
+computer. The local Paseo daemon keeps the local project path in session metadata and the SSH launcher
+changes to the VM mount path before starting Claude. Browser tools go through this computer's Remote AI Chrome MCP helper. The Claude account route
+stays behind the local account bridge; the VM receives only its short-lived local proxy credential.
+
+The SSH host needs Python 3, `davfs2`, FUSE access, a `claude` executable on the login shell's `PATH`, and
+permission to mount and unmount a temporary `davfs2` workspace without an interactive prompt. For a
+non-root SSH user, this usually means administrator-approved non-interactive `sudo` access to `mount`,
+`umount` and `chown` for the temporary credentials file. Its SSH server must permit remote TCP forwarding
+to loopback. The saved SSH host must already be
+trusted in Remote AI, and the local Chrome MCP helper must be enabled.
+Each new remote conversation gets a private mount and Claude configuration directory. Remote AI attempts to
+unmount it when the conversation is archived or the desktop worker shuts down. This first version applies
+to new Claude conversations; it does not migrate an existing local Claude session to a different host.
 
 ## Implementation
 
@@ -91,8 +138,9 @@ this behavior, the provider configuration schema and the projected-history curso
 
 Run the desktop build, `cli-gui/*.test.ts` using the desktop Vitest config, and `cli_gui` Rust tests plus Clippy.
 `apps/desktop/scripts/test-cli-gui-accounts.mjs` installs and runs the official Claude and Gemini executables
-in `.codex-tmp/cli-gui-accounts` against a controlled account-proxy fixture. It verifies model selection and
-real CLI replies without making paid model requests. Pass a local Codex executable as the first argument
+in `.codex-tmp/cli-gui-accounts` against a controlled account-proxy fixture. It verifies model selection,
+isolated side questions, same-turn steering and real CLI replies without making paid model requests.
+Pass a local Codex executable as the first argument
 to run all six changes of provider through the production Agent Hub controller and real CLI processes.
 The test starts an isolated Codex home with a local Responses server, checks that each model request contains
 the previous message, then verifies the ordered transcript after a cold restart. Rust HTTP tests verify the shared GUI

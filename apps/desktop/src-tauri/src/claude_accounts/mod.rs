@@ -2,6 +2,7 @@
 pub(crate) mod authorization_browser;
 mod cli;
 mod credentials;
+mod discovery;
 mod login;
 mod native;
 mod oauth;
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{Emitter, Manager, Runtime};
 
+pub(crate) use discovery::start;
 pub(crate) use store::{is_claude_id, list};
 type Result<T> = std::result::Result<T, Error>;
 
@@ -156,6 +158,11 @@ fn execute<R: Runtime>(app: &tauri::AppHandle<R>, request: Request) -> Result<Va
             Value::Null
         }
     };
+    notify_accounts_changed(app)?;
+    Ok(value)
+}
+
+fn notify_accounts_changed<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<()> {
     app.emit("accounts-changed", ())
         .map_err(|_| Error::Storage)?;
     crate::codex_gui::web::publish(
@@ -165,7 +172,7 @@ fn execute<R: Runtime>(app: &tauri::AppHandle<R>, request: Request) -> Result<Va
             "method": "claudeAccounts/changed", "params": {}
         }),
     );
-    Ok(value)
+    Ok(())
 }
 
 pub(crate) fn switch_blocking<R: Runtime>(

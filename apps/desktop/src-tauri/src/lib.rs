@@ -192,11 +192,14 @@ pub fn run() {
             }
         }
     }
-    builder
+    builder = builder
         .manage(desktop_open::OpenQueue::startup(launch_options.headless))
         .manage(download_files::DownloadFileState::default())
-        .append_invoke_initialization_script(platform::interface_locale::initialization_script())
-        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+        .append_invoke_initialization_script(platform::interface_locale::initialization_script());
+    let skip_single_instance_for_smoke = cfg!(debug_assertions)
+        && std::env::var_os("REMOTEAI_SMOKE_ALLOW_SECOND_INSTANCE").is_some();
+    if !skip_single_instance_for_smoke {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             // Validate again after the platform's single-instance argument transport.
             if desktop_open::invalid_shell_launch(&args) {
                 return;
@@ -212,7 +215,9 @@ pub fn run() {
                 Ok(_) => desktop_open::second_launch(app, &args, &cwd),
                 Err(error) => eprintln!("invalid launch request: {error}"),
             }
-        }))
+        }));
+    }
+    builder
         .plugin(tauri_plugin_deep_link::init())
         .manage(AppState::default())
         .manage(storage_cleanup::State::default())
@@ -289,6 +294,7 @@ pub fn run() {
                 main_window::restore_or_set_default(app)?;
             }
             commands::initialize_local_state(app.handle());
+            claude_accounts::start(app.handle());
             codex_gui::releases::start(app.handle());
             codex_gui::push_notifications::start(app.handle(), &settings);
             chrome_plugin::refresh_on_startup();
@@ -929,8 +935,11 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Reopen { .. }) {
                 system_tray::show_dashboard(app);
             }
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
                 if gui_terminal::defer_exit(app, &api) {
+                    return;
+                }
+                if cli_gui::defer_exit(app, &api, code) {
                     return;
                 }
                 codex_gui::shutdown(app);

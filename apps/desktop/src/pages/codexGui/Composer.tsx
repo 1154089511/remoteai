@@ -3,6 +3,7 @@ import { localBrowserClient } from '../../../../../shared/file-preview/workspace
 import { hubServiceIds } from '../../../../../shared/cli-gui/hubSession';
 import { EngineSelector } from '../../../../../shared/cli-gui/EngineSelector';
 import { AgentAccess } from '../../../../../shared/cli-gui/CliModePicker';
+import { ClaudeSideQuestion } from '../../../../../shared/cli-gui/ClaudeSideQuestion';
 import { useQueueEditor } from '../../../../../shared/remote-chat/client/useQueueEditor';
 import type { AgentHub } from '../../../../../shared/cli-gui/useAgentHub';
 import modeStyles from './AccessPicker.module.less';
@@ -47,6 +48,7 @@ import { LocalProjectBrowser } from './LocalProjectBrowser';
 import { useComposerFileReferences } from '../../../../../shared/chat/ChatFileReferences';
 import { useComposerImageAnnotations } from '../../../../../shared/chat/ImageAnnotations';
 import { localGitClient } from "./localGitClient";
+import { ClaudeExecutionLocation } from "./ClaudeExecutionLocation";
 import { SkillInput, type SkillInputHandle } from "./SkillInput";
 import { useNextPromptSuggestion } from './useNextPromptSuggestion';
 import { compactCommand } from "./composerOptions";
@@ -149,6 +151,7 @@ export const Composer = forwardRef<ComposerHandle, {
       queue={agentQueue ? {
         move: (_, id, direction) => { void agentQueue.act(direction === 'up' ? 'queueMoveUp' : 'queueMoveDown', id); },
         remove: (_, id) => { void agentQueue.act('queueRemove', id); },
+        steer: agentQueue.waitForIdle ? undefined : (_, id) => agentQueue.act('queueSendNow', id),
         flush: () => agentQueue.act('queueFlush'),
       } : controller.queue}
       editDisabled={agentQueue ? queueEditor.editDisabled : disabled || reading || !active}
@@ -180,7 +183,10 @@ export const Composer = forwardRef<ComposerHandle, {
         <ComposerAddMenu cwd={project} active={active} disabled={disabled} anchor={composer}
           onFiles={() => setDialog("files")} onGoal={codexActions ? () => setDialog("goal") : undefined}
           onPlugin={(plugin) => addAttachments([plugin])} onSkill={(skill) => skillInput.current?.addSkill(skill)} />
+        {active && hub?.question && <ClaudeSideQuestion question={hub.question} disabled={state.connection !== 'ready'} />}
         <div className={styles.composerSecondary}>
+          {hub?.external && hub.engine === 'claude' && !hub.target &&
+            <ClaudeExecutionLocation hub={hub} />}
           {hub?.external ? <AgentAccess classes={{ trigger: modeStyles.trigger, panel: modeStyles.panel,
             heading: modeStyles.heading, option: modeStyles.option, copy: modeStyles.copy, check: modeStyles.check }} />
             : <AccessPicker value={state.settings.access}

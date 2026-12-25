@@ -15,6 +15,13 @@ Claude Code offers three paths:
 - **Import local account:** reads the target computer's current native CLI login into a managed profile.
   It does not modify the imported configuration or attempt Claude Desktop cookie/profile access.
 
+At startup, Remote AI also checks the local Claude Code login in the background. It uses the CLI's
+default configuration directory or `CLAUDE_CONFIG_DIR`. A new user and organization pair gets an isolated
+profile. Discovery preserves the current selection and skips expired credentials without a refresh token.
+It only updates an existing profile when the local credentials are newer than the saved and managed copies.
+Deleting an account leaves a local identity digest so a restart will respect that choice. You can still
+import the account manually.
+
 The official CLI route was probed with Claude Code 2.1.322 on Windows. Its printed authorization
 parameters were compared with the PKCE implementation. No real account authorization or token was used
 in automated tests. Anthropic does not support third-party applications offering Claude.ai login:

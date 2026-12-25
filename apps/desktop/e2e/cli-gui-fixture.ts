@@ -14,6 +14,8 @@ export const sidebarCodexThread: Thread = { id: 'codex-history', name: '评审�
 
 export function createCliGuiFixture(ready = true, options: { manualInstall?: boolean } = {}) {
   let rejectSend = false;
+  let sideAnswer = '这次检查包括共享组件和现有测试。';
+  const setSideAnswer = (answer: string) => { sideAnswer = answer; };
   const failSendOnce = () => { rejectSend = true; };
   const installed = new Set(ready ? ['claude', 'gemini'] : []);
   const installing = new Set<string>();
@@ -95,6 +97,7 @@ export function createCliGuiFixture(ready = true, options: { manualInstall?: boo
       return next;
     }
     if (input.action === 'status') return { threadSwitchV1: true, fileAttachmentsV1: true,
+      ...(input.engine === 'claude' && { steerV1: true, sideQuestionV1: true }),
       conversationReferencesV1: true, queueV1: true,
       status: installing.has(input.engine) ? 'installing'
       : installed.has(input.engine) ? 'ready' : 'missing', version: '0.15.4', progress: progress.get(input.engine),
@@ -127,11 +130,23 @@ export function createCliGuiFixture(ready = true, options: { manualInstall?: boo
     const session = sessions.find(item => item.id === input.id && item.engine === input.engine);
     if (!session) throw new Error('client.cliGui.invalidRequest');
     if (input.action === 'image') return images.get(`${session.id}:${input.source}`);
+    if (input.action === 'sideQuestion') {
+      if (input.engine !== 'claude') throw new Error('client.cliGui.invalidRequest');
+      return { answer: sideAnswer };
+    }
     const pending = queues.get(session.id) ?? [];
+    const steer = (text: string, turnId: string) => {
+      if (session.activeTurnId !== turnId || session.status !== 'running') throw new Error('client.cliGui.busy');
+      const list = entries.get(session.id)!;
+      const first = (list.at(-1)?.last ?? 2) + 1;
+      list.push({ id: String(first), first, last: first, role: 'user', text });
+      notify();
+    };
     if (input.action === 'queue') {
       const index = pending.findIndex(item => item.messageId === input.messageId);
       if (index < 0) throw new Error('client.cliGui.invalidRequest');
       const item = pending.splice(index, 1)[0];
+      if (input.command === 'queueSendNow' && input.steerTurnId) steer(item.text, input.steerTurnId);
       if (input.command === 'queueMoveUp' || input.command === 'queueMoveDown') {
         pending.splice(index + (input.command === 'queueMoveUp' ? -1 : 1), 0, item);
       }
@@ -146,6 +161,7 @@ export function createCliGuiFixture(ready = true, options: { manualInstall?: boo
       : entries.get(session.id), cursor: { epoch: 'test', seq: input.cursor ? 0 : 1 }, hasOlder: !input.cursor };
     if (input.action === 'send') {
       if (rejectSend) { rejectSend = false; throw new Error('client.cliGui.connectionFailed'); }
+      if (input.steerTurnId) { steer(input.text, input.steerTurnId); return {}; }
       if (input.enqueue) {
         queues.set(session.id, [...pending, input]); notify(); return {};
       }
@@ -180,8 +196,9 @@ export function createCliGuiFixture(ready = true, options: { manualInstall?: boo
     older?: CliHistory['entries']) => {
     const session = sessions.find(value => value.id === `${engine}-history`)!;
     if (older) olderPages.set(session.id, older);
+    session.activeTurnId = engine === 'claude' && status === 'running' ? 'live-turn' : undefined;
     session.status = status; entries.set(session.id, items); notify();
   };
   return { transport, calls, accounts, models, failSendOnce, setInstallProgress, finishInstall, setHistory, setCatalog,
-    codex, codexThreads, codexPrompts };
+    codex, codexThreads, codexPrompts, setSideAnswer };
 }

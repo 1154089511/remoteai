@@ -5,12 +5,14 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createWorker } from './cli-gui-acp-process.mjs';
+import { claudeControls } from './fixtures/claude-controls.mjs';
 
 const desktop = fileURLToPath(new URL('../', import.meta.url));
 const root = resolve(desktop, '../../.codex-tmp/cli-gui-accounts');
 await mkdir(root, { recursive: true });
 const calls = [];
-const imageData = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+const controls = claudeControls();
+const imageData = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
 const imageUrl = `data:image/png;base64,${imageData}`;
 const proxy = createServer(async (request, response) => {
   if (request.headers.authorization !== 'Bearer test-gui-account') { response.writeHead(401).end(); return; }
@@ -24,12 +26,13 @@ const proxy = createServer(async (request, response) => {
   const body = JSON.parse(text); calls.push(body);
   if (request.url !== '/v1/messages') { response.writeHead(404).end(); return; }
   console.log('GUI model request', body.model, body.messages?.length);
+  const reply = await controls.respond(body, request.headers['session-id']) ?? 'Remote AI account route verified.';
   response.writeHead(200, { 'content-type': 'text/event-stream' });
   const events = [
     { type: 'message_start', message: { id: 'msg_test', type: 'message', role: 'assistant', model: body.model,
       content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 0 } } },
     { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Remote AI account route verified.' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: reply } },
     { type: 'content_block_stop', index: 0 },
     { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 8 } },
     { type: 'message_stop' },
@@ -114,6 +117,7 @@ try {
     const catalog = await request({ engine, action: 'catalog', cwd: root });
     assert.equal(catalog.status, 'ready', JSON.stringify(catalog));
     assert.equal(catalog.models[0].id, 'remoteai-test-model');
+    if (engine === 'claude') await controls.verify(request, root);
     const session = await request({ engine, action: 'create', cwd: root, model: 'remoteai-test-model', effort: 'high' });
     const before = calls.length;
     const text = '';

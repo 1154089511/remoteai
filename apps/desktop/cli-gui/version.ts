@@ -9,7 +9,11 @@ const WINDOWS_PROBES = { claude: 'claude --version', gemini: 'gemini --version' 
 export const CLI_PACKAGES = { claude: '@anthropic-ai/claude-code', gemini: '@google/gemini-cli' } as const;
 
 export async function managedCommand(root: string, engine: ExternalEngine): Promise<string[] | undefined> {
-  const manifestPath = join(root, 'runtime/node_modules', CLI_PACKAGES[engine], 'package.json');
+  return packageCommand(join(root, 'runtime'), engine);
+}
+
+export async function packageCommand(prefix: string, engine: ExternalEngine): Promise<string[] | undefined> {
+  const manifestPath = join(prefix, 'node_modules', CLI_PACKAGES[engine], 'package.json');
   try {
     const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as { bin: Record<string, string> | string };
     const entry = typeof manifest.bin === 'string' ? manifest.bin : manifest.bin[engine];
