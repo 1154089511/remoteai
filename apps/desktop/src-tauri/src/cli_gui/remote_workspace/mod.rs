@@ -68,6 +68,7 @@ struct RemoteWorkspaceSession {
     remote_cwd: String,
     remote_mcp_config: String,
     remote_config_dir: String,
+    remote_state_dir: String,
     active_processes: AtomicUsize,
     lifecycle: Arc<Mutex<()>>,
 }
@@ -152,6 +153,7 @@ impl RemoteWorkspaceManager {
             remote_cwd: String::new(),
             remote_mcp_config: String::new(),
             remote_config_dir: String::new(),
+            remote_state_dir: String::new(),
             active_processes: AtomicUsize::new(0),
             lifecycle: Arc::new(Mutex::new(())),
         };
@@ -177,9 +179,14 @@ impl RemoteWorkspaceManager {
                     .map(str::to_owned)
                     .ok_or_else(|| "client.cliGui.remoteWorkspaceUnavailable".to_owned())
             };
-            Ok::<_, String>((path("cwd")?, path("mcpConfig")?, path("configDir")?))
+            Ok::<_, String>((
+                path("cwd")?,
+                path("mcpConfig")?,
+                path("configDir")?,
+                path("stateDir")?,
+            ))
         })();
-        let (cwd, mcp_config, config_dir) = match paths {
+        let (cwd, mcp_config, config_dir, state_dir) = match paths {
             Ok(paths) => paths,
             Err(error) => {
                 cleanup_remote_workspace(&remote.ssh, &workspace_token).await;
@@ -190,6 +197,7 @@ impl RemoteWorkspaceManager {
         remote.remote_cwd = cwd;
         remote.remote_mcp_config = mcp_config;
         remote.remote_config_dir = config_dir.clone();
+        remote.remote_state_dir = state_dir;
         let remote = Arc::new(remote);
         self.sessions
             .lock()
@@ -324,7 +332,7 @@ impl RemoteWorkspaceSession {
         {
             return Err("client.cliGui.invalidRequest".to_owned());
         }
-        let environment = format!("{}/claude-env.json", self.remote_config_dir);
+        let environment = format!("{}/claude-env.json", self.remote_state_dir);
         let mut inner = format!(
             "cd -- {} && exec python3 -c {} {} {} --",
             shell_quote(&self.remote_cwd),
@@ -640,7 +648,7 @@ try:
    try: path.unlink()
    except OSError: pass
   out({'error':'mountFailed'}); sys.exit(0)
- out({'cwd':str(root),'mcpConfig':str(mcp),'configDir':str(claude)})
+ out({'cwd':str(root),'mcpConfig':str(mcp),'configDir':str(claude),'stateDir':str(state)})
 except subprocess.TimeoutExpired: out({'error':'mountFailed'})
 except Exception: out({'error':'mountFailed'})
 "#;
@@ -693,7 +701,7 @@ except Exception: out({'error':'mountFailed'})
 
 const CLAUDE_LAUNCH_SCRIPT: &str = r#"
 import json,os,sys
-mcp=sys.argv[0]; env_file=sys.argv[1]; args=sys.argv[3:]
+mcp=sys.argv[1]; env_file=sys.argv[2]; args=sys.argv[4:]
 with open(env_file,encoding='utf-8') as file: env=json.load(file)
 os.execvpe('claude',['claude','--mcp-config',mcp,*args],{**os.environ,**env})
 "#;
@@ -715,6 +723,61 @@ mod tests {
         assert_eq!(
             shell_quote("a'; touch /tmp/x; #"),
             "'a'\"'\"'; touch /tmp/x; #'"
+        );
+    }
+
+    /// `python3 -c <script> <mcp> <env> -- <args>` puts `-c` in argv[0], so the
+    /// launcher must read its own inputs from argv[1..] and forward args from argv[4..].
+    /// A regression here silently launched Claude with the MCP config as its environment.
+    #[test]
+    fn claude_launcher_reads_its_inputs_past_the_dash_c_argument() {
+        let python = std::process::Command::new("python3")
+            .arg("--version")
+            .output();
+        if python.is_err() || !python.as_ref().is_ok_and(|output| output.status.success()) {
+            // The launcher itself always runs on the remote Linux host; Windows CI may
+            // lack python3 and must not fail because of that.
+            return;
+        }
+        let script = CLAUDE_LAUNCH_SCRIPT.replace(
+            "os.execvpe('claude',['claude','--mcp-config',mcp,*args],{**os.environ,**env})",
+            "print(json.dumps({'mcp':mcp,'env':env,'args':args}))",
+        );
+        assert_ne!(
+            script, CLAUDE_LAUNCH_SCRIPT,
+            "launcher exec line moved; update this test"
+        );
+        let dir = std::env::temp_dir().join(format!("remoteai-launcher-{}", random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env_file = dir.join("claude-env.json");
+        std::fs::write(
+            &env_file,
+            r#"{"ANTHROPIC_BASE_URL":"http://127.0.0.1:43121"}"#,
+        )
+        .unwrap();
+        let output = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(&script)
+            .arg("/remote/mcp.json")
+            .arg(&env_file)
+            .arg("--")
+            .arg("--output-format")
+            .arg("stream-json")
+            .output()
+            .expect("python3 should run the Claude launcher");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "launcher failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: Value =
+            serde_json::from_slice(&output.stdout).expect("launcher should print JSON");
+        assert_eq!(value["mcp"], "/remote/mcp.json");
+        assert_eq!(value["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:43121");
+        assert_eq!(
+            value["args"],
+            serde_json::json!(["--output-format", "stream-json"])
         );
     }
 }

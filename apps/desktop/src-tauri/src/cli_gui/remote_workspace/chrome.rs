@@ -93,6 +93,10 @@ async fn proxy_client(
     let mut command = Command::new(executable);
     command
         .arg(format!("--chrome-mcp={client_id}"))
+        // The GUI owns a plugin host for its own workers, but this helper is a
+        // standalone STDIO bridge for the VM. Inheriting the host would make it
+        // hand its streams back to this process and exit before serving MCP.
+        .env_remove(crate::windows_plugin_host::HOST_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

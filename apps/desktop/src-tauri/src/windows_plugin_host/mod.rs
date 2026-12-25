@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Mutex};
 use tokio::sync::oneshot;
 
-const HOST_ENV: &str = "REMOTEAI_PLUGIN_HOST";
+pub(crate) const HOST_ENV: &str = "REMOTEAI_PLUGIN_HOST";
 const WORKER_ARGUMENT: &str = "--plugin-host-owned";
 const PREFIXES: [&str; 3] = [
     "--chrome-mcp=",
